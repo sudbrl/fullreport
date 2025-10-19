@@ -1,17 +1,31 @@
 import streamlit as st
 import pandas as pd
+import numpy as np
 from openpyxl.styles import Font
 from datetime import datetime
-import io, os, tempfile, traceback
+import io
+import traceback
 
-# --- Hide Streamlit UI components ---
-st.markdown("""
-    <style>
-    #MainMenu {visibility: hidden;}
-    footer {visibility: hidden;}
-    header {visibility: hidden;}
-    </style>
-""", unsafe_allow_html=True)
+###############################################################################
+# ---------------------------  PAGE CONFIG  ------------------------------------
+st.set_page_config(page_title="📊 Unified Report Generator", layout="centered")
+
+
+def inject_global_css():
+    st.markdown(
+        """
+        <style>
+        #MainMenu {visibility: hidden;}
+        footer {visibility: hidden;}
+        header {visibility: hidden;}
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+# Inject once at startup
+inject_global_css()
 
 ###############################################################################
 # -------------------------  LOGIN PAGE  --------------------------------------
@@ -70,14 +84,7 @@ with st.sidebar:
 
 ###############################################################################
 # ---------------------------  ORIGINAL APP  ----------------------------------
-st.set_page_config(page_title="📊 Unified Report Generator", layout="centered")
-st.markdown("""
-    <style>
-    #MainMenu {visibility: hidden;}
-    footer {visibility: hidden;}
-    header {visibility: hidden;}
-    </style>
-""", unsafe_allow_html=True)
+# Page config and base CSS handled at startup
 
 ###############################################################################
 # ----------------------------- CONSTANTS -------------------------------------
@@ -96,14 +103,30 @@ STAFF_LOANS = {
 
 ###############################################################################
 # ----------------------------- UTILITIES -------------------------------------
-def autofit_excel(writer):
+def autofit_excel(writer, sample_rows: int = 200, max_width: int = 60):
     for ws in writer.sheets.values():
-        for col in ws.columns:
-            max_len = max(len(str(cell.value or "")) for cell in col)
-            ws.column_dimensions[col[0].column_letter].width = max_len + 2
+        max_row = min(ws.max_row or 1, sample_rows)
+        for col_cells in ws.iter_cols(
+            min_row=1, max_row=max_row, min_col=1, max_col=ws.max_column
+        ):
+            max_len = 0
+            for cell in col_cells:
+                value_len = len(str(cell.value or ""))
+                if value_len > max_len:
+                    max_len = value_len
+            col_letter = col_cells[0].column_letter
+            ws.column_dimensions[col_letter].width = min(max_len + 2, max_width)
+
+
+@st.cache_data(show_spinner=False)
+def read_excel_from_bytes(file_bytes: bytes) -> pd.DataFrame:
+    with io.BytesIO(file_bytes) as buffer:
+        # Read only needed columns to reduce IO/memory
+        return pd.read_excel(buffer, usecols=KEEP_SLIPPAGE)
 
 ###############################################################################
 # --------------------------- PRE-PROCESS -------------------------------------
+@st.cache_data(show_spinner=False)
 def preprocess_slippage(df):
     df.columns = df.columns.str.strip()
     miss = [c for c in KEEP_SLIPPAGE if c not in df.columns]
@@ -125,6 +148,7 @@ def preprocess_slippage(df):
     df['Prov_cat'] = df['Prov_init'].map(CAT_NAMES)
     return df
 
+@st.cache_data(show_spinner=False)
 def preprocess_comp(df):
     df = df.copy()
     df['Ac Type Desc'] = df['Ac Type Desc'].str.strip().str.upper()
@@ -135,6 +159,7 @@ def preprocess_comp(df):
 
 ###############################################################################
 # --------------------------- SLIPPAGE ----------------------------------------
+@st.cache_data(show_spinner=False)
 def detect_slippage(df_prev, df_curr):
     prev = df_prev[['Main Code', 'Prov_rank', 'Prov_cat']].rename(
         columns={'Prov_rank': 'rank_prev', 'Prov_cat': 'cat_prev'})
@@ -145,15 +170,15 @@ def detect_slippage(df_prev, df_curr):
     full = (df_curr[df_curr['Main Code'].isin(merged['Main Code'])]
             .merge(merged[['Main Code', 'rank_prev', 'cat_prev']], on='Main Code'))
 
-    full['Movement'] = full.apply(
-        lambda r: "Slippage" if r['Prov_rank'] > r['rank_prev'] else
-                  "Upgrade" if r['Prov_rank'] < r['rank_prev'] else
-                  "Stable", axis=1)
+    # Vectorized movement computation
+    delta = full['Prov_rank'].to_numpy() - full['rank_prev'].to_numpy()
+    full['Movement'] = np.where(delta > 0, "Slippage", np.where(delta < 0, "Upgrade", "Stable"))
 
     cols = ['Branch Name', 'Main Code', 'Ac Type Desc', 'Name',
             'Limit', 'Balance', 'cat_prev', 'Prov_cat', 'Movement']
     return full[cols].rename(columns={'Prov_cat': 'cat_curr'})
 
+@st.cache_data(show_spinner=False)
 def category_matrix(df, group_col=None):
     index = group_col if group_col else pd.Series(0, index=df.index, name='dummy')
     mat = (df
@@ -251,21 +276,17 @@ def main():
     st.write("Upload **Previous** and **Current** Excel files to generate one consolidated report.")
 
     prev_upl = st.file_uploader("📅 Previous period", type=['xlsx'])
-    curr_upl = st.file_uploader("📅 Current period",  type=['xlsx'])
+    curr_upl = st.file_uploader("📅 Current period", type=['xlsx'])
 
     if prev_upl and curr_upl:
         if st.button("Generate Report"):
             with st.spinner("Processing…"):
                 try:
-                    with tempfile.NamedTemporaryFile(suffix='.xlsx', delete=False) as tmp_prev, \
-                         tempfile.NamedTemporaryFile(suffix='.xlsx', delete=False) as tmp_curr:
-                        tmp_prev_path = tmp_prev.name
-                        tmp_curr_path = tmp_curr.name
-                        tmp_prev.write(prev_upl.getbuffer())
-                        tmp_curr.write(curr_upl.getbuffer())
+                    prev_bytes = prev_upl.getbuffer().tobytes()
+                    curr_bytes = curr_upl.getbuffer().tobytes()
 
-                    df_prev_raw = pd.read_excel(tmp_prev_path)
-                    df_curr_raw = pd.read_excel(tmp_curr_path)
+                    df_prev_raw = read_excel_from_bytes(prev_bytes)
+                    df_curr_raw = read_excel_from_bytes(curr_bytes)
 
                     # Slippage
                     df_prev_sl = preprocess_slippage(df_prev_raw)
@@ -299,9 +320,7 @@ def main():
                         file_name=f"unified_report_{datetime.now():%Y%m%d_%H%M%S}.xlsx",
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
-                    # Clean temp files
-                    os.unlink(tmp_prev_path)
-                    os.unlink(tmp_curr_path)
+                    # Temp files are no longer used
 
                 except Exception as ex:
                     st.error("❌ Processing failed")
